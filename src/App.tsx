@@ -3,11 +3,20 @@ import Icon from "./Icons";
 import type { IconName } from "./Icons";
 import type { EditorState, PageBackground, Selection } from "./types";
 import { prepareDocument, downloadHtml } from "./document";
-import { importFile } from "./importer";
+import { importFile, looksLikeHtml } from "./importer";
 import sampleHtml from "./sample.html?raw";
-import { loadDraft, saveDraft } from "./storage";
+import {
+  deleteRecentDraft,
+  loadDraft,
+  loadRecentDrafts,
+  saveDraft,
+} from "./storage";
 import type { Draft } from "./storage";
 import FontPicker from "./FontPicker";
+import PasteModal from "./PasteModal";
+import PresentModal from "./PresentModal";
+import { ChartDataEditor, TableDataEditor } from "./ChartEditor";
+import ModulePatchPanel from "./ModulePatchPanel";
 import { printFonts, fontCss } from "./fonts";
 import {
   backgroundPresets,
@@ -23,15 +32,19 @@ const emptyState: EditorState = {
   source: null,
   pages: [],
   page: 0,
+  slideMode: "page",
   selection: null,
+  selectedIds: [],
   objects: [],
   undo: false,
   redo: false,
   warnings: 0,
+  overflows: [],
   documentFonts: [],
   documentColors: [],
   background: null,
   grid: null,
+  snapEnabled: true,
 };
 // 编辑包里不能按 ID 写回手册源文件的修改类型
 function untraceable(selection: Selection): string[] {
@@ -79,6 +92,7 @@ function NumberField({
   step = 1,
   unit = "px",
   className = "",
+  baseClass = "number-field",
 }: {
   label: string;
   value: number;
@@ -88,11 +102,12 @@ function NumberField({
   step?: number;
   unit?: string;
   className?: string;
+  baseClass?: string;
 }) {
   const [text, setText] = useState(String(Math.round(value * 10) / 10));
   useEffect(() => setText(String(Math.round(value * 10) / 10)), [value]);
   return (
-    <label className={`number-field ${className}`.trim()}>
+    <label className={`${baseClass} ${className}`.trim()}>
       <span>{label}</span>
       <input
         type="number"
@@ -224,6 +239,7 @@ export default function App() {
   const frame = useRef<HTMLIFrameElement>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   const imageInput = useRef<HTMLInputElement>(null);
+  const insertImageInput = useRef<HTMLInputElement>(null);
   const svgInput = useRef<HTMLInputElement>(null);
   const backgroundInput = useRef<HTMLInputElement>(null);
   const selectedId = useRef<string | undefined>(undefined);
@@ -251,6 +267,17 @@ export default function App() {
   const [notice, setNotice] = useState("");
   const [saveStatus, setSaveStatus] = useState("示例文档");
   const [draft, setDraft] = useState<Draft>();
+  const [recentDrafts, setRecentDrafts] = useState<Draft[]>([]);
+  const [recentOpen, setRecentOpen] = useState(false);
+  const [pasteOpen, setPasteOpen] = useState(false);
+  const [pasteSeed, setPasteSeed] = useState("");
+  const [presentOpen, setPresentOpen] = useState(false);
+  const [addPageMenuOpen, setAddPageMenuOpen] = useState(false);
+  const [shapeMenuOpen, setShapeMenuOpen] = useState(false);
+  const [dragPageIndex, setDragPageIndex] = useState<number | null>(null);
+  const [dragOverPageIndex, setDragOverPageIndex] = useState<number | null>(null);
+  const [overflowCursor, setOverflowCursor] = useState(0);
+  const [aspectLocked, setAspectLocked] = useState(false);
   const [help, setHelp] = useState(false);
   const [zoom, setZoom] = useState<number | null>(null);
   const [availableWidth, setAvailableWidth] = useState(800);
@@ -330,6 +357,9 @@ export default function App() {
       .catch(() => {
         /* Import/edit still works if storage is disabled. */
       });
+    loadRecentDrafts()
+      .then((items) => setRecentDrafts(items))
+      .catch(() => {});
   }, []);
   useEffect(() => {
     const node = workspace.current;
@@ -374,7 +404,12 @@ export default function App() {
             name: fileName.current,
             savedAt: Date.now(),
           })
-            .then(() => setSaveStatus("已保存到此浏览器"))
+            .then(() => {
+              setSaveStatus("已保存到此浏览器");
+              void loadRecentDrafts()
+                .then((items) => setRecentDrafts(items))
+                .catch(() => {});
+            })
             .catch(() => setSaveStatus("本机保存失败，请下载 HTML"));
         }
       }
@@ -411,6 +446,10 @@ export default function App() {
   }, [loading]);
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
+      const inInput =
+        event.target instanceof HTMLInputElement ||
+        event.target instanceof HTMLTextAreaElement ||
+        (event.target instanceof HTMLElement && event.target.isContentEditable);
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") {
         event.preventDefault();
         command("export");
@@ -418,19 +457,62 @@ export default function App() {
       if (
         (event.metaKey || event.ctrlKey) &&
         event.key.toLowerCase() === "z" &&
-        !(
-          event.target instanceof HTMLInputElement ||
-          event.target instanceof HTMLTextAreaElement
-        )
+        !inInput
       ) {
         event.preventDefault();
         command("history", event.shiftKey ? "redo" : "undo");
       }
-      if (event.key === "Escape") setHelp(false);
+      if (
+        (event.metaKey || event.ctrlKey) &&
+        event.key.toLowerCase() === "a" &&
+        !inInput &&
+        !pasteOpen &&
+        !presentOpen &&
+        !help
+      ) {
+        event.preventDefault();
+        command("selectAll");
+      }
+      if (
+        (event.metaKey || event.ctrlKey) &&
+        event.key.toLowerCase() === "d" &&
+        !inInput &&
+        selectedId.current
+      ) {
+        event.preventDefault();
+        command("duplicateSelected");
+      }
+      if (event.key === "Escape") {
+        setHelp(false);
+        setPasteOpen(false);
+        setRecentOpen(false);
+        setAddPageMenuOpen(false);
+        setShapeMenuOpen(false);
+      }
+    };
+    const onPaste = (event: ClipboardEvent) => {
+      if (pasteOpen || presentOpen) return;
+      const target = event.target;
+      if (
+        target instanceof HTMLInputElement ||
+        target instanceof HTMLTextAreaElement ||
+        (target instanceof HTMLElement && target.isContentEditable)
+      )
+        return;
+      const text = event.clipboardData?.getData("text/plain") || "";
+      if (looksLikeHtml(text)) {
+        event.preventDefault();
+        setPasteSeed(text);
+        setPasteOpen(true);
+      }
     };
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [command]);
+    window.addEventListener("paste", onPaste);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("paste", onPaste);
+    };
+  }, [command, pasteOpen, presentOpen, help]);
 
   const handleImport = async (file?: File) => {
     if (!file) return;
@@ -627,7 +709,11 @@ export default function App() {
       }${grid.rhythm ? ` · ${grid.rhythm}px 基线` : ""}`
     : "布局网格";
   const showFloatingToolbar =
-    !!selection && selection.kind === "text" && !loading && tab !== "background";
+    state.selectedIds.length <= 1 &&
+    !!selection &&
+    selection.kind === "text" &&
+    !loading &&
+    tab !== "background";
   const typographyScopes = selection?.scopes.filter(
     (scope) =>
       ["page-style", "book-style", "page-heading", "book-heading"].includes(
@@ -790,12 +876,83 @@ export default function App() {
           </div>
         </div>
         <div className="top-actions">
+          {recentDrafts.length > 0 && (
+            <div className="popover-anchor desktop-only-action">
+              <button
+                className="button secondary"
+                onClick={() => setRecentOpen((v) => !v)}
+                aria-expanded={recentOpen}
+              >
+                <Icon name="folder" size={16} />
+                最近
+              </button>
+              {recentOpen && (
+                <div className="popover-menu recent-menu" role="menu">
+                  <div className="popover-menu-title">本机最近文档</div>
+                  {recentDrafts.map((item) => {
+                    const id = item.id || item.name;
+                    return (
+                      <div className="recent-item" key={id}>
+                        <button
+                          type="button"
+                          className="recent-open"
+                          onClick={() => {
+                            openDocument(item.html, item.name);
+                            setRecentOpen(false);
+                          }}
+                        >
+                          <strong>{item.name.replace(/\.(html?|zip)$/i, "")}</strong>
+                          <small>
+                            {new Date(item.savedAt).toLocaleString("zh-CN", {
+                              month: "numeric",
+                              day: "numeric",
+                              hour: "2-digit",
+                              minute: "2-digit",
+                            })}
+                          </small>
+                        </button>
+                        <button
+                          type="button"
+                          className="mini-icon-btn"
+                          aria-label={`删除最近记录 ${item.name}`}
+                          onClick={() => {
+                            void deleteRecentDraft(id).then(setRecentDrafts);
+                          }}
+                        >
+                          <Icon name="close" size={12} />
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+          <button
+            className="button secondary desktop-only-action"
+            onClick={() => {
+              setPasteSeed("");
+              setPasteOpen(true);
+            }}
+          >
+            <Icon name="code" size={16} />
+            粘贴代码
+          </button>
           <button
             className="button secondary"
             onClick={() => fileInput.current?.click()}
           >
             <Icon name="upload" />
             导入文件
+          </button>
+          <button
+            className="button secondary desktop-only-action"
+            onClick={() => setPresentOpen(true)}
+            disabled={loading || !state.pages.length}
+            title="全屏放映演示"
+          >
+            <Icon name="play" size={15} />
+            放映
           </button>
           <button
             className="button primary"
@@ -841,43 +998,158 @@ export default function App() {
           </div>
           <div className="nav-scroll">
             {tab === "pages" ? (
-              <ol className="page-list">
-                {state.pages.map((p, i) => (
-                  <li key={p.id}>
+              <>
+                <div className="page-actions-bar" role="toolbar" aria-label="页面管理">
+                  <div className="popover-anchor">
                     <button
-                      className={`page-card ${i === state.page ? "selected" : ""}`}
-                      onClick={() => command("page", i)}
-                      aria-label={`第 ${i + 1} 页 ${p.title}`}
-                      aria-current={i === state.page ? "page" : undefined}
+                      type="button"
+                      className="page-action-btn"
+                      disabled={loading || !state.pages.length}
+                      onClick={() => setAddPageMenuOpen((v) => !v)}
+                      aria-expanded={addPageMenuOpen}
                     >
-                      <span
-                        className="page-preview"
-                        style={{
-                          background:
-                            p.color === "#ffffff" ? "#f7f9fc" : p.color,
-                        }}
+                      <Icon name="plus" size={13} />
+                      新增页
+                    </button>
+                    {addPageMenuOpen && (
+                      <div className="popover-menu template-menu" role="menu">
+                        {[
+                          ["title-body", "标题与正文"],
+                          ["two-col", "左右双栏对比"],
+                          ["cover", "章节大标题封面"],
+                          ["blank", "空白页"],
+                        ].map(([tpl, label]) => (
+                          <button
+                            key={tpl}
+                            type="button"
+                            className="popover-item"
+                            onClick={() => {
+                              command("addPage", { template: tpl });
+                              setAddPageMenuOpen(false);
+                            }}
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    className="page-action-btn"
+                    disabled={loading || !state.pages.length}
+                    title="复制当前页（保留同风格版式）"
+                    onClick={() => command("duplicatePage", { index: state.page })}
+                  >
+                    <Icon name="copy" size={13} />
+                    复制页
+                  </button>
+                  <button
+                    type="button"
+                    className="page-action-icon"
+                    aria-label="当前页上移"
+                    title="上移一页"
+                    disabled={loading || state.page <= 0}
+                    onClick={() =>
+                      command("reorderPage", {
+                        from: state.page,
+                        to: state.page - 1,
+                      })
+                    }
+                  >
+                    <Icon name="arrow-up" size={13} />
+                  </button>
+                  <button
+                    type="button"
+                    className="page-action-icon"
+                    aria-label="当前页下移"
+                    title="下移一页"
+                    disabled={loading || state.page >= state.pages.length - 1}
+                    onClick={() =>
+                      command("reorderPage", {
+                        from: state.page,
+                        to: state.page + 1,
+                      })
+                    }
+                  >
+                    <Icon name="arrow-down" size={13} />
+                  </button>
+                  <button
+                    type="button"
+                    className="page-action-icon danger"
+                    aria-label="删除当前页"
+                    title="删除当前页"
+                    disabled={loading || state.pages.length <= 1}
+                    onClick={() => command("deletePage", { index: state.page })}
+                  >
+                    <Icon name="trash" size={13} />
+                  </button>
+                </div>
+                <ol className="page-list">
+                  {state.pages.map((p, i) => (
+                    <li
+                      key={`${p.id}-${i}`}
+                      draggable
+                      className={
+                        dragOverPageIndex === i ? "page-drop-target" : undefined
+                      }
+                      onDragStart={() => setDragPageIndex(i)}
+                      onDragOver={(e) => {
+                        e.preventDefault();
+                        if (dragPageIndex !== null && dragPageIndex !== i)
+                          setDragOverPageIndex(i);
+                      }}
+                      onDragLeave={() => {
+                        if (dragOverPageIndex === i) setDragOverPageIndex(null);
+                      }}
+                      onDrop={(e) => {
+                        e.preventDefault();
+                        if (dragPageIndex !== null && dragPageIndex !== i) {
+                          command("reorderPage", { from: dragPageIndex, to: i });
+                        }
+                        setDragPageIndex(null);
+                        setDragOverPageIndex(null);
+                      }}
+                      onDragEnd={() => {
+                        setDragPageIndex(null);
+                        setDragOverPageIndex(null);
+                      }}
+                    >
+                      <button
+                        className={`page-card ${i === state.page ? "selected" : ""}`}
+                        onClick={() => command("page", i)}
+                        aria-label={`第 ${i + 1} 页 ${p.title}`}
+                        aria-current={i === state.page ? "page" : undefined}
                       >
-                        <span className="preview-corner" />
                         <span
-                          className="preview-number"
+                          className="page-preview"
                           style={{
-                            color:
-                              p.color !== "#ffffff" ? "#ffffff" : undefined,
+                            background:
+                              p.color === "#ffffff" ? "#f7f9fc" : p.color,
                           }}
                         >
-                          {String(i + 1).padStart(2, "0")}
+                          <span className="preview-corner" />
+                          <span
+                            className="preview-number"
+                            style={{
+                              color:
+                                p.color !== "#ffffff" ? "#ffffff" : undefined,
+                            }}
+                          >
+                            {String(i + 1).padStart(2, "0")}
+                          </span>
                         </span>
-                      </span>
-                      <span className="page-card-text">
-                        <strong>{p.title}</strong>
-                        <span>
-                          {p.width} × {p.height}
+                        <span className="page-card-text">
+                          <strong>{p.title}</strong>
+                          <span>
+                            {p.width} × {p.height}
+                          </span>
                         </span>
-                      </span>
-                    </button>
-                  </li>
-                ))}
-              </ol>
+                      </button>
+                    </li>
+                  ))}
+                </ol>
+              </>
             ) : tab === "objects" ? (
               <div className="object-list">
                 <label className="object-filter">
@@ -890,8 +1162,11 @@ export default function App() {
                     <option value="all">全部对象</option>
                     <option value="text">文字</option>
                     <option value="image">照片 / 图片</option>
+                    <option value="chart">数据图表</option>
+                    <option value="table">数据表格</option>
                     <option value="graphic">暗纹 / SVG 图形</option>
                     <option value="shape">色块</option>
+                    <option value="container">底色框 / 卡片容器</option>
                   </select>
                 </label>
                 {state.objects
@@ -899,23 +1174,40 @@ export default function App() {
                     (object) =>
                       objectFilter === "all" || object.kind === objectFilter,
                   )
-                  .map((object) => (
-                    <button
-                      key={object.id}
-                      className={selection?.id === object.id ? "active" : ""}
-                      onClick={() => command("select", object.id)}
-                    >
-                      <Icon
-                        name={
-                          object.kind === "image" || object.kind === "graphic"
-                            ? "image"
-                            : "type"
+                  .map((object) => {
+                    const isSelected =
+                      selection?.id === object.id ||
+                      state.selectedIds.includes(object.id);
+                    return (
+                      <button
+                        key={object.id}
+                        className={isSelected ? "active" : ""}
+                        onClick={(event) =>
+                          command(
+                            event.shiftKey ? "toggleSelect" : "select",
+                            object.id,
+                          )
                         }
-                        size={15}
-                      />
-                      <span>{object.label}</span>
-                    </button>
-                  ))}
+                      >
+                        <Icon
+                          name={
+                            object.kind === "chart"
+                              ? "chart"
+                              : object.kind === "table"
+                                ? "table"
+                                : object.kind === "image" ||
+                                    object.kind === "graphic"
+                                  ? "image"
+                                  : object.kind === "container"
+                                    ? "layers"
+                                    : "type"
+                          }
+                          size={15}
+                        />
+                        <span>{object.label}</span>
+                      </button>
+                    );
+                  })}
               </div>
             ) : (
               <div className="background-library">
@@ -1118,6 +1410,76 @@ export default function App() {
             <div className="current-page">
               <span className="blue-square" />第 {state.page + 1} 页{" "}
               <span className="page-total">/ {state.pages.length || "—"}</span>
+              {state.slideMode === "slide" && (
+                <span className="slide-badge">幻灯片</span>
+              )}
+            </div>
+            <div className="insert-tools" role="toolbar" aria-label="插入画布元素">
+              <button
+                type="button"
+                className="insert-btn"
+                disabled={loading}
+                title="插入标题文本框"
+                onClick={() => command("insertElement", { type: "heading" })}
+              >
+                <Icon name="type" size={14} />
+                标题
+              </button>
+              <button
+                type="button"
+                className="insert-btn"
+                disabled={loading}
+                title="插入正文文本框"
+                onClick={() => command("insertElement", { type: "text" })}
+              >
+                <Icon name="plus" size={13} />
+                正文
+              </button>
+              <button
+                type="button"
+                className="insert-btn"
+                disabled={loading}
+                title="插入本地图片或 Logo"
+                onClick={() => insertImageInput.current?.click()}
+              >
+                <Icon name="image" size={14} />
+                图片
+              </button>
+              <div className="popover-anchor">
+                <button
+                  type="button"
+                  className="insert-btn"
+                  disabled={loading}
+                  aria-expanded={shapeMenuOpen}
+                  title="插入形状、徽章或分割线"
+                  onClick={() => setShapeMenuOpen((v) => !v)}
+                >
+                  <Icon name="shapes" size={14} />
+                  形状
+                </button>
+                {shapeMenuOpen && (
+                  <div className="popover-menu shape-menu" role="menu">
+                    {[
+                      ["rect", "圆角卡片矩形"],
+                      ["pill", "要点徽章标签"],
+                      ["circle", "装饰圆形"],
+                      ["divider", "主题分割线"],
+                    ].map(([shapeType, shapeLabel]) => (
+                      <button
+                        key={shapeType}
+                        type="button"
+                        className="popover-item"
+                        onClick={() => {
+                          command("insertElement", { type: shapeType });
+                          setShapeMenuOpen(false);
+                        }}
+                      >
+                        {shapeLabel}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
             </div>
             <div className="canvas-tools">
               <ToolButton
@@ -1145,6 +1507,20 @@ export default function App() {
                 disabled={loading || !grid}
                 onClick={() => command("grid", !(grid?.visible ?? true))}
               />
+              <button
+                type="button"
+                className={`snap-toggle${state.snapEnabled ? " active" : ""}`}
+                aria-label={state.snapEnabled ? "关闭自动吸附" : "开启自动吸附"}
+                title={
+                  state.snapEnabled
+                    ? "关闭网格与对象自动吸附（拖动时按 Alt 也可临时关闭）"
+                    : "开启网格与对象自动吸附"
+                }
+                disabled={loading}
+                onClick={() => command("snap", !state.snapEnabled)}
+              >
+                吸附 {state.snapEnabled ? "开" : "关"}
+              </button>
               <ToolButton
                 icon="print"
                 title="打印 / 另存为 PDF"
@@ -1277,6 +1653,7 @@ export default function App() {
                 onRestore={() => command("restoreFont", { scope: batchScope })}
               />
               <NumberField
+                baseClass="quick-field"
                 className="quick-number quick-size"
                 label="字号"
                 value={selection.fontSize}
@@ -1284,6 +1661,7 @@ export default function App() {
                 onChange={(size) => patch({ "font-size": `${size}px` })}
               />
               <NumberField
+                baseClass="quick-field"
                 className="quick-number quick-weight"
                 label="字重"
                 value={selection.fontWeight}
@@ -1302,7 +1680,7 @@ export default function App() {
               <label className="quick-color" title="文字颜色">
                 <input
                   type="color"
-                  aria-label="文字颜色"
+                  aria-label="快速文字颜色"
                   value={selection.color}
                   onChange={(event) => patch({ color: event.target.value })}
                 />
@@ -1311,7 +1689,7 @@ export default function App() {
               <span className="quick-divider" />
               <button
                 className={`quick-format-button${selection.bold ? " active" : ""}`}
-                aria-label="加粗"
+                aria-label="快速加粗"
                 aria-pressed={selection.bold}
                 title="加粗"
                 onClick={() => patch({ "font-weight": selection.bold ? "400" : "700" })}
@@ -1320,7 +1698,7 @@ export default function App() {
               </button>
               <button
                 className={`quick-format-button italic${selection.italic ? " active" : ""}`}
-                aria-label="斜体"
+                aria-label="快速斜体"
                 aria-pressed={selection.italic}
                 title="斜体"
                 onClick={() => patch({ "font-style": selection.italic ? "normal" : "italic" })}
@@ -1329,7 +1707,7 @@ export default function App() {
               </button>
               <button
                 className={`quick-format-button underline${selection.underline ? " active" : ""}`}
-                aria-label="下划线"
+                aria-label="快速下划线"
                 aria-pressed={selection.underline}
                 title="下划线"
                 onClick={() => patch({ "text-decoration-line": selection.underline ? "none" : "underline" })}
@@ -1337,12 +1715,12 @@ export default function App() {
                 U
               </button>
               <span className="quick-divider" />
-              <div className="quick-align" aria-label="文字对齐">
+              <div className="quick-align" aria-label="快速文字对齐">
                 {(["left", "center", "right"] as const).map((align) => (
                   <button
                     key={align}
                     className={selection.align === align || (selection.align === "start" && align === "left") ? "active" : ""}
-                    aria-label={align === "left" ? "左对齐" : align === "center" ? "居中对齐" : "右对齐"}
+                    aria-label={align === "left" ? "快速左对齐" : align === "center" ? "快速居中对齐" : "快速右对齐"}
                     aria-pressed={selection.align === align || (selection.align === "start" && align === "left")}
                     title={align === "left" ? "左对齐" : align === "center" ? "居中对齐" : "右对齐"}
                     onClick={() => patch({ "text-align": align, "text-align-last": "auto" })}
@@ -1382,21 +1760,39 @@ export default function App() {
           <footer className="statusbar">
             <span>
               <Icon name="cursor" size={13} />{" "}
-              {selection
-                ? `已选中：${selection.label.slice(0, 22)}`
-                : "选择一个对象开始编辑"}
+              {state.selectedIds.length > 1
+                ? `已多选 ${state.selectedIds.length} 个对象（Shift+点击增减）`
+                : selection
+                  ? `已选中：${selection.label.slice(0, 22)}`
+                  : "点选对象编辑，或按住 Shift 多选对齐"}
             </span>
-            <span className={state.warnings ? "warning-status" : ""}>
-              {state.warnings
-                ? `${state.warnings} 个对象可能超出页面，请检查`
-                : grid
-                  ? grid.visible
-                    ? grid.columns
-                      ? `拖动吸附到 ${gridLabel} 与对象边缘 · Alt 自由移动`
-                      : `拖动吸附到${gridLabel}与对象边缘 · Alt 自由移动`
-                    : "对象对齐吸附开启 · Alt 自由移动"
-                  : "按住 Alt 拖动可关闭网格吸附"}
-            </span>
+            {state.overflows.length > 0 ? (
+              <button
+                type="button"
+                className="warning-status overflow-jump"
+                onClick={() => {
+                  const target =
+                    state.overflows[overflowCursor % state.overflows.length];
+                  setOverflowCursor((c) => c + 1);
+                  if (target) command("select", target.id);
+                }}
+              >
+                <Icon name="alert" size={13} />
+                {state.overflows.length} 个对象可能溢出，点击定位
+              </button>
+            ) : (
+              <span>
+                {!state.snapEnabled
+                  ? "自动吸附已关闭 · 1px 自由拖动与缩放"
+                  : grid
+                    ? grid.visible
+                      ? grid.columns
+                        ? `拖动吸附到 ${gridLabel} 与对象边缘 · Alt 自由移动`
+                        : `拖动吸附到${gridLabel}与对象边缘 · Alt 自由移动`
+                      : "对象对齐吸附开启 · Alt 自由移动"
+                    : "按住 Alt 拖动可关闭网格吸附"}
+              </span>
+            )}
           </footer>
         </main>
 
@@ -1407,13 +1803,21 @@ export default function App() {
             <span>
               {tab === "background"
                 ? `第 ${state.page + 1} 页`
-                : selection
-                ? selection.image
-                  ? "图片"
-                  : selection.tag === "svg"
-                    ? "图形"
-                    : "文字 / 对象"
-                : "未选择"}
+                : state.selectedIds.length > 1
+                  ? `多选 ${state.selectedIds.length} 项`
+                  : selection
+                    ? selection.kind === "chart"
+                      ? "数据图表"
+                      : selection.kind === "table"
+                        ? "数据表格"
+                        : selection.image
+                          ? "图片"
+                          : selection.tag === "svg"
+                            ? "图形"
+                            : selection.kind === "container"
+                              ? "模块容器"
+                              : "文字 / 对象"
+                    : "未选择"}
             </span>
           </div>
           <div className="inspector-scroll">
@@ -1428,10 +1832,77 @@ export default function App() {
               <>
                 <section className="inspector-section selected-summary">
                   <span className="object-kind">
-                    <Icon name={selection.image ? "image" : "type"} size={17} />
-                    {selection.image ? "所选图片" : "所选对象"}
+                    <Icon
+                      name={
+                        selection.kind === "chart"
+                          ? "chart"
+                          : selection.kind === "table"
+                            ? "table"
+                            : selection.image
+                              ? "image"
+                              : "type"
+                      }
+                      size={17}
+                    />
+                    {state.selectedIds.length > 1
+                      ? `已多选 ${state.selectedIds.length} 个对象`
+                      : selection.kind === "chart"
+                        ? "所选数据图表"
+                        : selection.kind === "table"
+                          ? "所选数据表格"
+                          : selection.image
+                            ? "所选图片"
+                            : "所选对象"}
                   </span>
                   <p>{selection.label}</p>
+                  <div className="quick-element-actions" role="group" aria-label="对象快捷操作">
+                    <button
+                      type="button"
+                      className="chip-btn"
+                      title="复制对象 ⌘D"
+                      onClick={() => command("duplicateSelected")}
+                    >
+                      <Icon name="copy" size={12} /> 复制
+                    </button>
+                    <button
+                      type="button"
+                      className="chip-btn"
+                      title="置于顶层"
+                      onClick={() => command("layerOrder", "front")}
+                    >
+                      <Icon name="arrow-up" size={12} /> 置顶
+                    </button>
+                    <button
+                      type="button"
+                      className="chip-btn"
+                      title="置于底层"
+                      onClick={() => command("layerOrder", "back")}
+                    >
+                      <Icon name="arrow-down" size={12} /> 置底
+                    </button>
+                    <button
+                      type="button"
+                      className="chip-btn danger"
+                      title="删除对象 Delete"
+                      onClick={() => command("deleteSelected")}
+                    >
+                      <Icon name="trash" size={12} /> 删除
+                    </button>
+                  </div>
+                  {selection.overflowing && (
+                    <div className="overflow-callout" role="note">
+                      <span>此对象超出容器或页面边界</span>
+                      {selection.kind === "text" && (
+                        <button
+                          type="button"
+                          className="button secondary compact-fit"
+                          onClick={() => command("fitText")}
+                        >
+                          <Icon name="fit" size={13} /> 一键自适应防溢出
+                        </button>
+                      )}
+                    </div>
+                  )}
                   {state.source && untraceable(selection).length > 0 && (
                     <p className="hb-untraceable" role="note">
                       {untraceable(selection).join("；")}
@@ -1446,6 +1917,18 @@ export default function App() {
                     清除此对象的局部调整
                   </button>
                 </section>
+                {selection.chart && (
+                  <ChartDataEditor
+                    chart={selection.chart}
+                    onChange={(next) => command("updateChart", next)}
+                  />
+                )}
+                {selection.table && (
+                  <TableDataEditor
+                    table={selection.table}
+                    onChange={(next) => command("updateTable", next)}
+                  />
+                )}
                 <section className="inspector-section batch-section">
                   <h3>应用范围</h3>
                   <label className="select-field">
@@ -1495,7 +1978,23 @@ export default function App() {
                   })()}
                 </section>
                 <section className="inspector-section">
-                  <h3>位置与尺寸</h3>
+                  <div className="data-editor-head">
+                    <h3>位置与尺寸</h3>
+                    <button
+                      type="button"
+                      className={`chip-btn${aspectLocked ? " active" : ""}`}
+                      aria-label={aspectLocked ? "取消锁定比例" : "锁定宽高比例"}
+                      aria-pressed={aspectLocked}
+                      title="锁定宽高比（图片/图表拖角默认等比，按 Shift 可临时切换）"
+                      onClick={() => {
+                        const next = !aspectLocked;
+                        setAspectLocked(next);
+                        command("aspectLock", next);
+                      }}
+                    >
+                      {aspectLocked ? "已锁比例" : "锁定比例"}
+                    </button>
+                  </div>
                   <div className="field-grid">
                     <NumberField
                       label="X"
@@ -1511,28 +2010,93 @@ export default function App() {
                       label="宽"
                       value={selection.width}
                       min={20}
-                      onChange={(width) =>
-                        patch({
+                      onChange={(width) => {
+                        const styles: Record<string, string> = {
                           width: `${width}px`,
                           "max-width": "none",
                           "box-sizing": "border-box",
-                        })
-                      }
+                        };
+                        if (aspectLocked && selection.width > 0 && selection.height > 0) {
+                          const nextH = Math.max(
+                            16,
+                            Math.round((width / selection.width) * selection.height),
+                          );
+                          styles.height = `${nextH}px`;
+                        }
+                        patch(styles);
+                      }}
                     />
                     <NumberField
                       label="高"
                       value={selection.height}
                       min={16}
-                      onChange={(height) =>
-                        patch({
+                      onChange={(height) => {
+                        const styles: Record<string, string> = {
                           height: `${height}px`,
                           "box-sizing": "border-box",
-                        })
-                      }
+                        };
+                        if (aspectLocked && selection.width > 0 && selection.height > 0) {
+                          const nextW = Math.max(
+                            20,
+                            Math.round((height / selection.height) * selection.width),
+                          );
+                          styles.width = `${nextW}px`;
+                          styles["max-width"] = "none";
+                        }
+                        patch(styles);
+                      }}
                     />
                   </div>
+                  <div className="align-strip" role="group" aria-label="对象对齐与分布">
+                    <span className="align-strip-label">
+                      {state.selectedIds.length > 1
+                        ? `多选对齐（${state.selectedIds.length} 项）`
+                        : "画布对齐"}
+                    </span>
+                    <div className="align-strip-buttons">
+                      {[
+                        ["left", "左对齐"],
+                        ["center-x", "水平居中"],
+                        ["right", "右对齐"],
+                        ["top", "顶对齐"],
+                        ["center-y", "垂直居中"],
+                        ["bottom", "底对齐"],
+                      ].map(([mode, title]) => (
+                        <button
+                          key={mode}
+                          type="button"
+                          className="chip-btn"
+                          aria-label={`对象${title}`}
+                          title={title}
+                          onClick={() => command("alignSelected", mode)}
+                        >
+                          {title.replace("对齐", "")}
+                        </button>
+                      ))}
+                      {state.selectedIds.length >= 3 && (
+                        <>
+                          <button
+                            type="button"
+                            className="chip-btn"
+                            aria-label="水平等距分布"
+                            onClick={() => command("alignSelected", "distribute-x")}
+                          >
+                            水平分布
+                          </button>
+                          <button
+                            type="button"
+                            className="chip-btn"
+                            aria-label="垂直等距分布"
+                            onClick={() => command("alignSelected", "distribute-y")}
+                          >
+                            垂直分布
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  </div>
                   <p className="field-hint">
-                    拖动对象移动，右下角手柄调整大小。
+                    支持 8 向手柄缩放（四角按 Shift 切换等比）；空白处拖拽框选或 ⌘A 全选对象。
                   </p>
                 </section>
                 {selection.kind === "graphic" && selection.graphic ? (
@@ -1673,13 +2237,24 @@ export default function App() {
                   selection.kind === "text" && (
                     <section className="inspector-section">
                       <h3>文字排版</h3>
-                      <button
-                        className="button secondary full-width"
-                        onClick={() => command("editText")}
-                      >
-                        <Icon name="type" />
-                        编辑文字
-                      </button>
+                      <div className="text-primary-actions">
+                        <button
+                          className="button secondary"
+                          onClick={() => command("editText")}
+                        >
+                          <Icon name="type" />
+                          编辑文字
+                        </button>
+                        <button
+                          type="button"
+                          className="button secondary"
+                          title="自动收缩字号以贴合容器和页面，防止文字溢出"
+                          onClick={() => command("fitText")}
+                        >
+                          <Icon name="fit" size={15} />
+                          自适应字号
+                        </button>
+                      </div>
                       <FontPicker
                         selection={selection}
                         fonts={state.documentFonts}
@@ -1897,6 +2472,29 @@ export default function App() {
                       }
                     />
                   </label>
+                  <div className="field-grid">
+                    <NumberField
+                      label="圆角"
+                      value={selection.borderRadius}
+                      min={0}
+                      max={200}
+                      onChange={(radius) =>
+                        patch({ "border-radius": `${radius}px` })
+                      }
+                    />
+                    <NumberField
+                      label="透明"
+                      unit="%"
+                      value={selection.opacity}
+                      min={0}
+                      max={100}
+                      onChange={(opacity) =>
+                        patch({
+                          opacity: String(Math.max(0, Math.min(100, opacity)) / 100),
+                        })
+                      }
+                    />
+                  </div>
                   <button
                     className="text-button"
                     onClick={() => patch({ "background-color": "transparent" })}
@@ -1904,6 +2502,15 @@ export default function App() {
                     清除背景色
                   </button>
                 </section>
+                <ModulePatchPanel
+                  selection={selection}
+                  pageWidth={currentW}
+                  pageHeight={currentH}
+                  onSelectParent={() => command("selectParent")}
+                  onQuickLayout={(preset) => command("quickLayout", preset)}
+                  onReplaceHtml={(html) => command("replaceHtml", html)}
+                  onNotify={(msg) => setNotice(msg)}
+                />
               </>
             ) : (
               <>
@@ -1950,15 +2557,27 @@ export default function App() {
                   </div>
                 </section>
                 <section className="import-box">
-                  <h3>打开你的手册</h3>
-                  <p>拖入 HTML，或带图片和字体的 ZIP。</p>
-                  <button
-                    className="button secondary full-width"
-                    onClick={() => fileInput.current?.click()}
-                  >
-                    <Icon name="upload" size={16} />
-                    选择文件
-                  </button>
+                  <h3>打开或粘贴 AI HTML</h3>
+                  <p>直接粘贴 ChatGPT / Claude 代码，或拖入 HTML / ZIP。</p>
+                  <div className="import-box-actions">
+                    <button
+                      className="button primary full-width"
+                      onClick={() => {
+                        setPasteSeed("");
+                        setPasteOpen(true);
+                      }}
+                    >
+                      <Icon name="code" size={16} />
+                      粘贴 HTML 代码
+                    </button>
+                    <button
+                      className="button secondary full-width"
+                      onClick={() => fileInput.current?.click()}
+                    >
+                      <Icon name="upload" size={16} />
+                      选择文件
+                    </button>
+                  </div>
                 </section>
               </>
             )}
@@ -2013,6 +2632,27 @@ export default function App() {
         }}
       />
       <input
+        ref={insertImageInput}
+        className="visually-hidden"
+        type="file"
+        accept="image/png,image/jpeg,image/webp,image/gif,image/svg+xml"
+        aria-label="选择插入图片"
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          if (file) {
+            const reader = new FileReader();
+            reader.onload = () =>
+              command("insertElement", {
+                type: "image",
+                src: reader.result,
+                alt: file.name.replace(/\.[^.]+$/, "") || "图片",
+              });
+            reader.readAsDataURL(file);
+          }
+          e.target.value = "";
+        }}
+      />
+      <input
         ref={backgroundInput}
         className="visually-hidden"
         type="file"
@@ -2023,6 +2663,25 @@ export default function App() {
           event.target.value = "";
         }}
       />
+      {pasteOpen && (
+        <PasteModal
+          initialCode={pasteSeed}
+          onClose={() => setPasteOpen(false)}
+          onImport={(result) => {
+            setError("");
+            openDocument(result.html, result.name);
+            setNotice(result.notices.join(" "));
+          }}
+        />
+      )}
+      {presentOpen && (
+        <PresentModal
+          html={source.current}
+          pages={state.pages}
+          initialPage={state.page}
+          onClose={() => setPresentOpen(false)}
+        />
+      )}
       {draggingFile && (
         <div className="file-drop">
           <div>

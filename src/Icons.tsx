@@ -23,7 +23,23 @@ export type IconName =
   | "align-left"
   | "align-center"
   | "align-right"
-  | "align-justify";
+  | "align-justify"
+  | "code"
+  | "play"
+  | "copy"
+  | "trash"
+  | "layers"
+  | "chart"
+  | "table"
+  | "shapes"
+  | "arrow-up"
+  | "arrow-down"
+  | "alert"
+  | "folder"
+  | "maximize"
+  | "parent"
+  | "fit";
+
 const paths: Record<IconName, ReactNode> = {
   upload: (
     <>
@@ -119,7 +135,89 @@ const paths: Record<IconName, ReactNode> = {
   "align-center": <path d="M4 5h16M7 10h10M4 15h16M7 20h10" />,
   "align-right": <path d="M4 5h16M9 10h11M4 15h16M9 20h11" />,
   "align-justify": <path d="M4 5h16M4 10h16M4 15h16M4 20h16" />,
+  code: (
+    <>
+      <path d="m8 8-4 4 4 4" />
+      <path d="m16 8 4 4-4 4" />
+      <path d="m13.5 5-3 14" />
+    </>
+  ),
+  play: <path d="m7 4 13 8-13 8V4Z" />,
+  copy: (
+    <>
+      <rect x="9" y="9" width="11" height="11" rx="2" />
+      <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+    </>
+  ),
+  trash: (
+    <>
+      <path d="M3 6h18" />
+      <path d="M8 6V4h8v2" />
+      <path d="M6 6l1 14h10l1-14" />
+      <path d="M10 11v5M14 11v5" />
+    </>
+  ),
+  layers: (
+    <>
+      <path d="m12 3 9 5-9 5-9-5 9-5Z" />
+      <path d="m3 12 9 5 9-5" />
+      <path d="m3 16.5 9 5 9-5" />
+    </>
+  ),
+  chart: (
+    <>
+      <path d="M4 20V4" />
+      <path d="M4 20h16" />
+      <rect x="7" y="12" width="3" height="8" />
+      <rect x="12" y="8" width="3" height="12" />
+      <rect x="17" y="5" width="3" height="15" />
+    </>
+  ),
+  table: (
+    <>
+      <rect x="3" y="4" width="18" height="16" rx="2" />
+      <path d="M3 9h18M3 14h18M9 4v16M15 4v16" />
+    </>
+  ),
+  shapes: (
+    <>
+      <rect x="3" y="13" width="8" height="8" rx="1.5" />
+      <circle cx="17" cy="17" r="4" />
+      <path d="m12 3 5 8H7l5-8Z" />
+    </>
+  ),
+  "arrow-up": <path d="M12 19V5m-6 6 6-6 6 6" />,
+  "arrow-down": <path d="M12 5v14m-6-6 6 6 6-6" />,
+  alert: (
+    <>
+      <path d="M12 3 2.5 19.5h19L12 3Z" />
+      <path d="M12 9v5m0 3h.01" />
+    </>
+  ),
+  folder: (
+    <>
+      <path d="M3 6a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6Z" />
+    </>
+  ),
+  maximize: (
+    <>
+      <path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7" />
+    </>
+  ),
+  parent: (
+    <>
+      <rect x="3" y="3" width="18" height="18" rx="2" />
+      <path d="M12 16V8m-3.5 3.5L12 8l3.5 3.5" />
+    </>
+  ),
+  fit: (
+    <>
+      <path d="M4 7V4h3M20 7V4h-3M4 17v3h3M20 17v3h-3" />
+      <path d="M9 12h6M12 9v6" />
+    </>
+  ),
 };
+
 export default function Icon({
   name,
   size = 18,

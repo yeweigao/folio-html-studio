@@ -1,4 +1,5 @@
 import { unzipSync } from "fflate";
+import { inspectExternalScripts } from "./document";
 
 const MAX_FILE = 60 * 1024 * 1024;
 const mime: Record<string, string> = {
@@ -18,6 +19,7 @@ const mime: Record<string, string> = {
 };
 const decoder = new TextDecoder();
 const external = (url: string) => /^(?:[a-z][a-z\d+.-]*:|\/\/|#)/i.test(url);
+
 function resolvePath(url: string, from: string) {
   const path = decodeURIComponent(url.split(/[?#]/)[0]);
   const parts = (
@@ -33,11 +35,135 @@ function resolvePath(url: string, from: string) {
   }
   return result.join("/");
 }
+
 function asData(bytes: Uint8Array, name: string) {
   let binary = "";
   for (let i = 0; i < bytes.length; i += 8192)
     binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
   return `data:${mime[name.split(".").pop()!.toLowerCase()] || "application/octet-stream"};base64,${btoa(binary)}`;
+}
+
+function scriptNotices(html: string): string[] {
+  const { trusted, blocked } = inspectExternalScripts(html);
+  const notices: string[] = [];
+  if (trusted.length) {
+    notices.push(
+      `已通过可信 CDN 白名单放行外部脚本（${trusted.slice(0, 3).join("、")}${trusted.length > 3 ? " 等" : ""}）。`,
+    );
+  }
+  if (blocked.length) {
+    notices.push(
+      `已拦截 ${blocked.length} 个非白名单外链脚本（${blocked.slice(0, 2).join("、")}），防止沙箱外风险；如需运行请打包为单文件或 ZIP。`,
+    );
+  }
+  return notices;
+}
+
+export function looksLikeHtml(text: string): boolean {
+  const trimmed = text.trim();
+  if (trimmed.length < 16) return false;
+  if (/```(?:html?|xml)?\s*\n[\s\S]*?<[a-z]/i.test(trimmed)) return true;
+  return /<!doctype\s+html|<html\b|<body\b|<section\b|<div\b|<article\b|<main\b|<h[1-6]\b|<table\b|<svg\b/i.test(
+    trimmed,
+  );
+}
+
+export function extractCodeFromMarkdown(raw: string): string {
+  const trimmed = raw.trim();
+  const blocks: { lang: string; content: string }[] = [];
+  const regex = /```([a-zA-Z0-9_-]*)\s*\n([\s\S]*?)```/g;
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(trimmed)) !== null) {
+    const lang = (match[1] || "").toLowerCase();
+    const content = match[2].trim();
+    if (/<[a-z][\s\S]*>/i.test(content)) blocks.push({ lang, content });
+  }
+  if (blocks.length) {
+    blocks.sort((a, b) => {
+      const scoreA = (a.lang === "html" || a.lang === "htm" ? 100000 : 0) + a.content.length;
+      const scoreB = (b.lang === "html" || b.lang === "htm" ? 100000 : 0) + b.content.length;
+      return scoreB - scoreA;
+    });
+    return blocks[0].content;
+  }
+  // Handle truncated/unclosed fenced code block from AI copy
+  const openFence = trimmed.match(/```(?:html?|xml)?\s*\n([\s\S]+)$/i);
+  if (openFence && /<[a-z]/i.test(openFence[1])) return openFence[1].trim();
+  return trimmed;
+}
+
+export function parsePastedHtml(
+  raw: string,
+  customName?: string,
+): { html: string; name: string; notices: string[] } {
+  const extracted = extractCodeFromMarkdown(raw);
+  if (!/<(?:html|body|div|main|section|article|h[1-6]|p|table|svg|header|figure)\b/i.test(extracted)) {
+    throw new Error("粘贴的内容中没有识别到可编辑的 HTML 代码。");
+  }
+  const hasShell = /<html\b|<body\b|<!doctype\s+html/i.test(extracted);
+  const html = hasShell
+    ? extracted
+    : `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<style>
+body { margin: 0; font-family: system-ui, -apple-system, "PingFang SC", sans-serif; background: #ffffff; color: #182238; }
+</style>
+</head>
+<body>
+${extracted}
+</body>
+</html>`;
+
+  const doc = new DOMParser().parseFromString(html, "text/html");
+  const titleText =
+    customName?.trim() ||
+    doc.querySelector("title")?.textContent?.trim() ||
+    doc.querySelector("h1, h2")?.textContent?.trim().replace(/\s+/g, " ").slice(0, 32) ||
+    "粘贴的 HTML 演示文稿";
+  const safeName = titleText.replace(/[\\/:*?"<>|]+/g, "_").slice(0, 48);
+  const name = /\.html?$/i.test(safeName) ? safeName : `${safeName}.html`;
+
+  const notices: string[] = [];
+  if (extracted !== raw.trim()) {
+    notices.push("已自动从对话文本中提取 HTML 代码块。");
+  }
+  const localImages = [...doc.querySelectorAll("img[src],link[href]")].filter(
+    (el) => !external(el.getAttribute("src") || el.getAttribute("href") || ""),
+  );
+  if (localImages.length) {
+    notices.push(
+      "代码里包含本地相对路径资源；如图片缺失，可在画布中直接点选替换图片。",
+    );
+  }
+  notices.push(...scriptNotices(html));
+  return { html, name, notices };
+}
+
+export function extractHtmlFragment(raw: string): string {
+  const extracted = extractCodeFromMarkdown(raw);
+  if (!/<[a-z][\s\S]*>/i.test(extracted)) {
+    throw new Error("没有识别到有效的 HTML 片段。");
+  }
+  const doc = new DOMParser().parseFromString(extracted, "text/html");
+  doc
+    .querySelectorAll("script, iframe, object, embed, form, base, meta")
+    .forEach((el) => el.remove());
+  doc.body.querySelectorAll("*").forEach((el) => {
+    [...el.attributes].forEach((attr) => {
+      if (
+        /^on/i.test(attr.name) ||
+        (/^(href|src|xlink:href)$/i.test(attr.name) &&
+          /^\s*javascript:/i.test(attr.value))
+      ) {
+        el.removeAttribute(attr.name);
+      }
+    });
+  });
+  const inner = doc.body.innerHTML.trim();
+  if (!inner) throw new Error("提取后的 HTML 片段为空，请检查粘贴内容。");
+  return inner;
 }
 
 export async function importFile(
@@ -58,14 +184,16 @@ export async function importFile(
       (el) =>
         !external(el.getAttribute("src") || el.getAttribute("href") || ""),
     );
+    const notices = localImages.length
+      ? [
+          "这个 HTML 引用了外部文件。如果图片或字体缺失，请导入包含资源的 ZIP。",
+        ]
+      : [];
+    notices.push(...scriptNotices(html));
     return {
       html,
       name: file.name,
-      notices: localImages.length
-        ? [
-            "这个 HTML 引用了外部文件。如果图片或字体缺失，请导入包含资源的 ZIP。",
-          ]
-        : [],
+      notices,
     };
   }
 
@@ -178,7 +306,6 @@ export async function importFile(
           el.setAttribute(attr, resource(el.getAttribute(attr)!, main));
     });
   doc.querySelectorAll("img[srcset],source[srcset]").forEach((el) => {
-    // Local candidates can be made self-contained; existing data URIs are kept.
     const set = el.getAttribute("srcset")!;
     if (!set.includes("data:"))
       el.setAttribute(
@@ -201,8 +328,10 @@ export async function importFile(
     notices.push(
       `ZIP 含 ${names.length} 个 HTML，已打开 ${main}。要编辑其他文件，请单独打包后导入。`,
     );
+  const fullHtml = "<!DOCTYPE html>\n" + doc.documentElement.outerHTML;
+  notices.push(...scriptNotices(fullHtml));
   return {
-    html: "<!DOCTYPE html>\n" + doc.documentElement.outerHTML,
+    html: fullHtml,
     name: main.split("/").pop()!,
     notices,
   };

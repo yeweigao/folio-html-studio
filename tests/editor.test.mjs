@@ -378,6 +378,7 @@ test(
           await loaded(page, 3);
           await frame.locator("#fpage1 h2").click();
           const picker = page.getByLabel("字体", { exact: true });
+          await picker.waitFor();
           assert.ok(
             await picker
               .locator("option")
@@ -524,6 +525,9 @@ test(
             "normal",
           );
           await frame.locator("#fpage1 p").click();
+          await page
+            .locator(".selected-summary p", { hasText: "中文印刷正文" })
+            .waitFor();
           await picker.selectOption("library:noto-serif-sc");
           await frame.waitForFunction(
             () =>

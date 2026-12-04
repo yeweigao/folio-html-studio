@@ -34,7 +34,7 @@ export default function FontPicker({
       : `current:${selection.fontFamily}`;
   const select = (
     <select
-      aria-label="字体"
+      aria-label={compact ? "快速字体" : "字体"}
       value={value}
       disabled={!!loading}
       onChange={(event) => {
