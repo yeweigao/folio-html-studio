@@ -207,3 +207,114 @@ export function downloadHtml(html: string, name: string) {
   a.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
+
+export function downloadZip(bytes: Uint8Array, name: string) {
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  const url = URL.createObjectURL(
+    new Blob([copy], { type: "application/zip" }),
+  );
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `${name.replace(/\.(html?|zip)$/i, "") || "project"}_edited.zip`;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+export function printProjectDocuments(
+  docs: { path: string; html: string }[],
+  title: string,
+) {
+  const iframe = document.createElement("iframe");
+  iframe.style.position = "fixed";
+  iframe.style.left = "-99999px";
+  iframe.style.top = "0";
+  iframe.style.width = "1280px";
+  iframe.style.height = "900px";
+  iframe.style.border = "0";
+  iframe.setAttribute("aria-hidden", "true");
+
+  const escapeAttr = (value: string) =>
+    value
+      .replace(/&/g, "&amp;")
+      .replace(/"/g, "&quot;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;");
+
+  const framesHtml = docs
+    .map(
+      (doc, idx) =>
+        `<div class="folio-print-doc" data-doc-index="${idx}" data-doc-path="${escapeAttr(doc.path)}"><iframe class="folio-print-frame" sandbox="allow-scripts allow-same-origin" srcdoc="${escapeAttr(doc.html)}"></iframe></div>`,
+    )
+    .join("\n");
+
+  const hostHtml = `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>${escapeAttr(title)}</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #ffffff; }
+  .folio-print-doc { page-break-after: always; break-after: page; }
+  .folio-print-doc:last-child { page-break-after: auto; break-after: auto; }
+  .folio-print-frame { display: block; border: 0; width: 100%; height: 900px; overflow: hidden; }
+  @media print {
+    @page { margin: 0; }
+    html, body { margin: 0; padding: 0; }
+  }
+</style>
+</head>
+<body>
+${framesHtml}
+<script>
+  (async () => {
+    const frames = [...document.querySelectorAll(".folio-print-frame")];
+    await Promise.all(frames.map((frame) => new Promise((resolve) => {
+      const done = async () => {
+        try {
+          const doc = frame.contentDocument;
+          if (doc?.fonts?.ready) {
+            await Promise.race([doc.fonts.ready, new Promise((r) => setTimeout(r, 2000))]);
+          }
+          const body = doc?.body;
+          const root = doc?.documentElement;
+          const w = Math.max(body?.scrollWidth || 0, root?.scrollWidth || 0, 794);
+          const h = Math.max(body?.scrollHeight || 0, root?.scrollHeight || 0, 600);
+          frame.style.width = w + "px";
+          frame.style.height = h + "px";
+        } catch {}
+        resolve();
+      };
+      if (frame.contentDocument?.readyState === "complete") done();
+      else frame.addEventListener("load", done, { once: true });
+      setTimeout(resolve, 4000);
+    })));
+    setTimeout(() => {
+      window.focus();
+      window.print();
+    }, 150);
+  })();
+</script>
+</body>
+</html>`;
+
+  iframe.srcdoc = hostHtml;
+  document.body.appendChild(iframe);
+  const cleanup = () => {
+    setTimeout(() => iframe.remove(), 500);
+  };
+  iframe.addEventListener(
+    "load",
+    () => {
+      try {
+        iframe.contentWindow?.addEventListener("afterprint", cleanup, {
+          once: true,
+        });
+      } catch {
+        /* ignore */
+      }
+      setTimeout(() => iframe.remove(), 60000);
+    },
+    { once: true },
+  );
+}

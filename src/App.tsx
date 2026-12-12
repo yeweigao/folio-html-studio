@@ -1,13 +1,27 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import Icon from "./Icons";
 import type { IconName } from "./Icons";
-import type { EditorState, PageBackground, Selection } from "./types";
-import { prepareDocument, downloadHtml } from "./document";
-import { importFile, looksLikeHtml } from "./importer";
+import type { EditorState, PageBackground, ProjectBundle, Selection } from "./types";
+import {
+  prepareDocument,
+  downloadHtml,
+  downloadZip,
+  printProjectDocuments,
+} from "./document";
+import {
+  exportProjectZip,
+  importDataTransfer,
+  importDirectoryFiles,
+  importFile,
+  looksLikeHtml,
+  renderBundleHtml,
+  stripTrackingAttrs,
+} from "./importer";
 import sampleHtml from "./sample.html?raw";
 import {
   deleteRecentDraft,
   loadDraft,
+  loadDraftById,
   loadRecentDrafts,
   saveDraft,
 } from "./storage";
@@ -15,6 +29,7 @@ import type { Draft } from "./storage";
 import FontPicker from "./FontPicker";
 import PasteModal from "./PasteModal";
 import PresentModal from "./PresentModal";
+import type { PresentDoc } from "./PresentModal";
 import { ChartDataEditor, TableDataEditor } from "./ChartEditor";
 import ModulePatchPanel from "./ModulePatchPanel";
 import { printFonts, fontCss } from "./fonts";
@@ -238,6 +253,7 @@ export default function App() {
   const channel = useRef(crypto.randomUUID());
   const frame = useRef<HTMLIFrameElement>(null);
   const fileInput = useRef<HTMLInputElement>(null);
+  const folderInput = useRef<HTMLInputElement>(null);
   const imageInput = useRef<HTMLInputElement>(null);
   const insertImageInput = useRef<HTMLInputElement>(null);
   const svgInput = useRef<HTMLInputElement>(null);
@@ -250,6 +266,9 @@ export default function App() {
   const floatingToolbar = useRef<HTMLDivElement>(null);
   const source = useRef(sampleHtml);
   const fileName = useRef("Field_Notes.html");
+  const projectRef = useRef<ProjectBundle | null>(null);
+  const exportModeRef = useRef<"default" | "single-html" | "switch">("default");
+  const pendingSwitchPathRef = useRef<string | null>(null);
   const pendingHistory = useRef<{
     undo: string[];
     redo: string[];
@@ -261,6 +280,7 @@ export default function App() {
   );
   const [frameRevision, setFrameRevision] = useState(0);
   const [state, setState] = useState<EditorState>(emptyState);
+  const [project, setProject] = useState<ProjectBundle | null>(null);
   const [name, setName] = useState("Field Notes");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -331,13 +351,22 @@ export default function App() {
     );
   }, []);
   const openDocument = useCallback(
-    (html: string, nextName: string, imported = true) => {
+    (
+      html: string,
+      nextName: string,
+      imported = true,
+      nextProject: ProjectBundle | null = null,
+    ) => {
       source.current = html;
+      projectRef.current = nextProject;
+      setProject(nextProject);
       documentVersion.current++;
       setFontLoading("");
-      fileName.current = nextName;
+      fileName.current = nextProject ? nextProject.name : nextName;
       hasOpened.current = imported;
-      setName(nextName.replace(/\.(html?|zip)$/i, ""));
+      setName(
+        (nextProject ? nextProject.name : nextName).replace(/\.(html?|zip)$/i, ""),
+      );
       setLoading(true);
       setState(emptyState);
       setFrameHtml(prepareDocument(html, channel.current));
@@ -396,7 +425,41 @@ export default function App() {
       }
       if (data.type === "snapshot") {
         source.current = data.html;
-        if (hasOpened.current || !data.initial) {
+        const currentProj = projectRef.current;
+        if (currentProj) {
+          const nextDirty = !data.initial
+            ? Array.from(new Set([...currentProj.dirtyPaths, currentProj.activePath]))
+            : currentProj.dirtyPaths;
+          const updatedProj: ProjectBundle = {
+            ...currentProj,
+            editedHtmls: {
+              ...currentProj.editedHtmls,
+              [currentProj.activePath]: data.html,
+            },
+            dirtyPaths: nextDirty,
+          };
+          projectRef.current = updatedProj;
+          if (nextDirty.length !== currentProj.dirtyPaths.length) {
+            setProject(updatedProj);
+          }
+          if (hasOpened.current || !data.initial) {
+            hasOpened.current = true;
+            setSaveStatus("正在保存到本机…");
+            saveDraft({
+              html: data.html,
+              name: updatedProj.name,
+              savedAt: Date.now(),
+              project: updatedProj,
+            })
+              .then(() => {
+                setSaveStatus("已保存到此浏览器");
+                void loadRecentDrafts()
+                  .then((items) => setRecentDrafts(items))
+                  .catch(() => {});
+              })
+              .catch(() => setSaveStatus("本机保存失败，请下载 ZIP"));
+          }
+        } else if (hasOpened.current || !data.initial) {
           hasOpened.current = true;
           setSaveStatus("正在保存到本机…");
           saveDraft({
@@ -415,8 +478,70 @@ export default function App() {
       }
       if (data.type === "export") {
         source.current = data.html;
-        downloadHtml(data.html, fileName.current);
-        setNotice("已下载可继续编辑的 HTML。重新导入即可接着修改。");
+        const currentProj = projectRef.current;
+        const mode = exportModeRef.current;
+        exportModeRef.current = "default";
+        if (currentProj && mode === "switch") {
+          const targetPath = pendingSwitchPathRef.current;
+          pendingSwitchPathRef.current = null;
+          if (!targetPath || targetPath === currentProj.activePath) return;
+          const prevHtml = currentProj.editedHtmls[currentProj.activePath];
+          const nextDirty =
+            prevHtml && prevHtml !== data.html
+              ? Array.from(
+                  new Set([...currentProj.dirtyPaths, currentProj.activePath]),
+                )
+              : currentProj.dirtyPaths;
+          const updatedEdited: Record<string, string> = {
+            ...currentProj.editedHtmls,
+            [currentProj.activePath]: data.html,
+          };
+          let targetHtml = updatedEdited[targetPath];
+          let notices: string[] = [];
+          if (!targetHtml) {
+            const rendered = renderBundleHtml(
+              currentProj.files,
+              targetPath,
+              undefined,
+              { trackOriginals: true },
+            );
+            targetHtml = rendered.html;
+            notices = rendered.notices;
+            updatedEdited[targetPath] = targetHtml;
+          }
+          const nextProject: ProjectBundle = {
+            ...currentProj,
+            activePath: targetPath,
+            editedHtmls: updatedEdited,
+            dirtyPaths: nextDirty,
+          };
+          setError("");
+          openDocument(targetHtml, nextProject.name, true, nextProject);
+          if (notices.length) setNotice(notices.join(" "));
+        } else if (currentProj && mode === "default") {
+          const updatedProj: ProjectBundle = {
+            ...currentProj,
+            editedHtmls: {
+              ...currentProj.editedHtmls,
+              [currentProj.activePath]: data.html,
+            },
+          };
+          projectRef.current = updatedProj;
+          const zipBytes = exportProjectZip(updatedProj);
+          downloadZip(zipBytes, updatedProj.name);
+          setNotice(
+            "已打包下载完整项目 ZIP（含全部 HTML 与 assets 资源），重新导入即可继续编辑。",
+          );
+        } else if (currentProj) {
+          const clean = stripTrackingAttrs(data.html);
+          const activeFileName =
+            currentProj.activePath.split("/").pop() || fileName.current;
+          downloadHtml(clean, activeFileName);
+          setNotice("已导出当前页为独立单文件 HTML。");
+        } else {
+          downloadHtml(data.html, fileName.current);
+          setNotice("已下载可继续编辑的 HTML。重新导入即可接着修改。");
+        }
       }
       if (data.type === "restore") {
         documentVersion.current++;
@@ -433,7 +558,7 @@ export default function App() {
     };
     window.addEventListener("message", listener);
     return () => window.removeEventListener("message", listener);
-  }, [command]);
+  }, [command, openDocument]);
   useEffect(() => {
     if (!loading) return;
     const timeout = setTimeout(() => {
@@ -514,6 +639,16 @@ export default function App() {
     };
   }, [command, pasteOpen, presentOpen, help]);
 
+  const applyImportResult = (result: {
+    html: string;
+    name: string;
+    notices: string[];
+    project?: ProjectBundle;
+  }) => {
+    openDocument(result.html, result.name, true, result.project ?? null);
+    setNotice(result.notices.join(" "));
+  };
+
   const handleImport = async (file?: File) => {
     if (!file) return;
     setError("");
@@ -521,8 +656,7 @@ export default function App() {
     setLoading(true);
     try {
       const result = await importFile(file);
-      openDocument(result.html, result.name);
-      setNotice(result.notices.join(" "));
+      applyImportResult(result);
     } catch (reason) {
       setError(
         reason instanceof Error
@@ -532,6 +666,97 @@ export default function App() {
       setLoading(false);
     }
   };
+
+  const handleFolderImport = async (fileList: FileList | null) => {
+    if (!fileList || !fileList.length) return;
+    setError("");
+    setNotice("");
+    setLoading(true);
+    try {
+      const result = await importDirectoryFiles(fileList);
+      applyImportResult(result);
+    } catch (reason) {
+      setError(
+        reason instanceof Error
+          ? reason.message
+          : "无法读取文件夹，请检查后重新导入。",
+      );
+      setLoading(false);
+    }
+  };
+
+  const handleDropImport = async (dataTransfer: DataTransfer) => {
+    setError("");
+    setNotice("");
+    setLoading(true);
+    try {
+      const result = await importDataTransfer(dataTransfer);
+      applyImportResult(result);
+    } catch (reason) {
+      setError(
+        reason instanceof Error
+          ? reason.message
+          : "无法读取拖入的文件或文件夹。",
+      );
+      setLoading(false);
+    }
+  };
+
+  const switchProjectFile = (targetPath: string) => {
+    const currentProj = projectRef.current;
+    if (!currentProj || currentProj.activePath === targetPath) return;
+    pendingSwitchPathRef.current = targetPath;
+    exportModeRef.current = "switch";
+    setLoading(true);
+    command("export");
+  };
+
+  const restoreDraftItem = async (item: Draft) => {
+    setError("");
+    setNotice("");
+    if (item.project) {
+      const proj = item.project;
+      const activeHtml =
+        proj.editedHtmls[proj.activePath] ||
+        renderBundleHtml(proj.files, proj.activePath, undefined, {
+          trackOriginals: true,
+        }).html;
+      openDocument(activeHtml, proj.name, true, proj);
+      return;
+    }
+    if (item.isProject && item.id) {
+      const full = await loadDraftById(item.id);
+      if (full?.project) {
+        const proj = full.project;
+        const activeHtml =
+          proj.editedHtmls[proj.activePath] ||
+          renderBundleHtml(proj.files, proj.activePath, undefined, {
+            trackOriginals: true,
+          }).html;
+        openDocument(activeHtml, proj.name, true, proj);
+        return;
+      }
+    }
+    if (item.html) {
+      openDocument(item.html, item.name, true, null);
+    }
+  };
+
+  const buildProjectDocs = (bundle: ProjectBundle): PresentDoc[] =>
+    bundle.htmlPaths.map((path) => {
+      const html =
+        path === bundle.activePath
+          ? source.current
+          : bundle.editedHtmls[path] ||
+            renderBundleHtml(bundle.files, path, undefined, {
+              trackOriginals: false,
+            }).html;
+      return {
+        path,
+        title: path,
+        html,
+      };
+    });
   const patch = (styles: Record<string, string>) =>
     command("patch", { styles, scope: batchScope });
   const applyTypographyToScope = (selection: Selection, scopeId: string) => {
@@ -822,7 +1047,7 @@ export default function App() {
       onDrop={(e) => {
         e.preventDefault();
         setDraggingFile(false);
-        void handleImport(e.dataTransfer.files[0]);
+        void handleDropImport(e.dataTransfer);
       }}
     >
       <header className="topbar">
@@ -840,6 +1065,11 @@ export default function App() {
             <span className="document-name" title={name}>
               {name}
             </span>
+            {project && project.htmlPaths.length > 1 && (
+              <span className="project-active-pill" title={project.activePath}>
+                {project.activePath}
+              </span>
+            )}
             {state.source && (
               <span
                 className="hb-source"
@@ -897,11 +1127,16 @@ export default function App() {
                           type="button"
                           className="recent-open"
                           onClick={() => {
-                            openDocument(item.html, item.name);
+                            void restoreDraftItem(item);
                             setRecentOpen(false);
                           }}
                         >
-                          <strong>{item.name.replace(/\.(html?|zip)$/i, "")}</strong>
+                          <strong>
+                            {item.name.replace(/\.(html?|zip)$/i, "")}
+                            {item.isProject && item.fileCount
+                              ? ` (${item.fileCount} 页)`
+                              : ""}
+                          </strong>
                           <small>
                             {new Date(item.savedAt).toLocaleString("zh-CN", {
                               month: "numeric",
@@ -947,6 +1182,14 @@ export default function App() {
           </button>
           <button
             className="button secondary desktop-only-action"
+            onClick={() => folderInput.current?.click()}
+            title="直接打开含 HTML 与 assets 资源的本地文件夹"
+          >
+            <Icon name="folder" size={15} />
+            导入文件夹
+          </button>
+          <button
+            className="button secondary desktop-only-action"
             onClick={() => setPresentOpen(true)}
             disabled={loading || !state.pages.length}
             title="全屏放映演示"
@@ -954,14 +1197,44 @@ export default function App() {
             <Icon name="play" size={15} />
             放映
           </button>
-          <button
-            className="button primary"
-            onClick={() => command("export")}
-            disabled={loading}
-          >
-            <Icon name="download" />
-            下载 HTML
-          </button>
+          {project && project.htmlPaths.length > 1 ? (
+            <>
+              <button
+                className="button secondary desktop-only-action"
+                onClick={() => {
+                  exportModeRef.current = "single-html";
+                  command("export");
+                }}
+                disabled={loading}
+                title="仅导出当前 HTML 文件为独立单文件"
+              >
+                导出当前页
+              </button>
+              <button
+                className="button primary"
+                onClick={() => {
+                  exportModeRef.current = "default";
+                  command("export");
+                }}
+                disabled={loading}
+              >
+                <Icon name="download" />
+                下载项目 ZIP
+              </button>
+            </>
+          ) : (
+            <button
+              className="button primary"
+              onClick={() => {
+                exportModeRef.current = "default";
+                command("export");
+              }}
+              disabled={loading}
+            >
+              <Icon name="download" />
+              下载 HTML
+            </button>
+          )}
         </div>
       </header>
 
@@ -999,6 +1272,45 @@ export default function App() {
           <div className="nav-scroll">
             {tab === "pages" ? (
               <>
+                {project && project.htmlPaths.length > 1 && (
+                  <section className="project-files-panel" aria-label="项目文件列表">
+                    <div className="project-files-head">
+                      <span>
+                        <Icon name="folder" size={13} /> 项目文件
+                      </span>
+                      <span className="project-files-count">
+                        {project.htmlPaths.length} 个 HTML
+                      </span>
+                    </div>
+                    <ul className="project-files-list">
+                      {project.htmlPaths.map((filePath) => {
+                        const isActive = filePath === project.activePath;
+                        const isDirty = project.dirtyPaths.includes(filePath);
+                        return (
+                          <li key={filePath}>
+                            <button
+                              type="button"
+                              className={`project-file-btn${isActive ? " active" : ""}`}
+                              aria-current={isActive ? "page" : undefined}
+                              title={filePath}
+                              disabled={loading}
+                              onClick={() => switchProjectFile(filePath)}
+                            >
+                              <span className="project-file-name">{filePath}</span>
+                              {isDirty && (
+                                <span
+                                  className="project-file-dirty"
+                                  title="已修改"
+                                  aria-label="已修改"
+                                />
+                              )}
+                            </button>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  </section>
+                )}
                 <div className="page-actions-bar" role="toolbar" aria-label="页面管理">
                   <div className="popover-anchor">
                     <button
@@ -1523,12 +1835,21 @@ export default function App() {
               </button>
               <ToolButton
                 icon="print"
-                title="打印 / 另存为 PDF"
+                title={
+                  project && project.htmlPaths.length > 1
+                    ? "合并打印全部 HTML 文件 / 另存为 PDF"
+                    : "打印 / 另存为 PDF"
+                }
                 onClick={() => {
                   setNotice(
                     "打印窗口中选择“另存为 PDF”，开启背景图形并关闭浏览器页眉页脚。",
                   );
-                  command("print");
+                  if (projectRef.current && projectRef.current.htmlPaths.length > 1) {
+                    const docs = buildProjectDocs(projectRef.current);
+                    printProjectDocuments(docs, projectRef.current.name);
+                  } else {
+                    command("print");
+                  }
                 }}
               />
             </div>
@@ -1536,9 +1857,11 @@ export default function App() {
           {draft && (
             <div className="resume-banner">
               <span>
-                此浏览器有上次保存的文档：<strong>{draft.name}</strong>
+                此浏览器有上次保存的
+                {draft.project || draft.isProject ? "多页项目" : "文档"}：
+                <strong>{draft.name}</strong>
               </span>
-              <button onClick={() => openDocument(draft.html, draft.name)}>
+              <button onClick={() => void restoreDraftItem(draft)}>
                 继续编辑 <Icon name="arrow" size={15} />
               </button>
               <button
@@ -2558,7 +2881,7 @@ export default function App() {
                 </section>
                 <section className="import-box">
                   <h3>打开或粘贴 AI HTML</h3>
-                  <p>直接粘贴 ChatGPT / Claude 代码，或拖入 HTML / ZIP。</p>
+                  <p>支持粘贴代码、拖入单文件 HTML、ZIP 或整个含 assets 的文件夹。</p>
                   <div className="import-box-actions">
                     <button
                       className="button primary full-width"
@@ -2576,6 +2899,13 @@ export default function App() {
                     >
                       <Icon name="upload" size={16} />
                       选择文件
+                    </button>
+                    <button
+                      className="button secondary full-width"
+                      onClick={() => folderInput.current?.click()}
+                    >
+                      <Icon name="folder" size={16} />
+                      选择文件夹
                     </button>
                   </div>
                 </section>
@@ -2596,6 +2926,18 @@ export default function App() {
         aria-label="选择 HTML 或 ZIP"
         onChange={(e) => {
           void handleImport(e.target.files?.[0]);
+          e.target.value = "";
+        }}
+      />
+      <input
+        ref={folderInput}
+        className="visually-hidden"
+        type="file"
+        multiple
+        aria-label="选择文件夹"
+        {...({ webkitdirectory: "", directory: "" } as Record<string, string>)}
+        onChange={(e) => {
+          void handleFolderImport(e.target.files);
           e.target.value = "";
         }}
       />
@@ -2669,7 +3011,7 @@ export default function App() {
           onClose={() => setPasteOpen(false)}
           onImport={(result) => {
             setError("");
-            openDocument(result.html, result.name);
+            openDocument(result.html, result.name, true, null);
             setNotice(result.notices.join(" "));
           }}
         />
@@ -2679,6 +3021,14 @@ export default function App() {
           html={source.current}
           pages={state.pages}
           initialPage={state.page}
+          projectDocs={
+            project && project.htmlPaths.length > 1
+              ? buildProjectDocs(project)
+              : undefined
+          }
+          initialDocIndex={
+            project ? Math.max(0, project.htmlPaths.indexOf(project.activePath)) : 0
+          }
           onClose={() => setPresentOpen(false)}
         />
       )}
@@ -2686,8 +3036,8 @@ export default function App() {
         <div className="file-drop">
           <div>
             <Icon name="upload" size={40} />
-            <h2>放开，打开你的文档</h2>
-            <p>支持 HTML 和包含资源的 ZIP</p>
+            <h2>放开，打开你的文档或项目</h2>
+            <p>支持单文件 HTML、ZIP 压缩包或整个含 assets 的文件夹</p>
           </div>
         </div>
       )}

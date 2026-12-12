@@ -3089,3 +3089,111 @@ input[type="color"] {
     display: none;
   }
 }
+
+/* Multi-HTML Project Workspace */
+.project-active-pill {
+  align-self: flex-start;
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 1px 7px;
+  border: 1px solid #d2def7;
+  border-radius: 999px;
+  background: #edf2ff;
+  color: #164be8;
+  font-size: 10px;
+  font-weight: 550;
+}
+.project-files-panel {
+  margin: 0 0 12px;
+  padding: 10px;
+  border: 1px solid #e1e8f3;
+  border-radius: 8px;
+  background: #f6f9fe;
+}
+.project-files-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #364762;
+}
+.project-files-head > span:first-child {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.project-files-count {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: #e7eefb;
+  color: #4f6488;
+  font-size: 10px;
+  font-weight: 500;
+}
+.project-files-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  max-height: 196px;
+  overflow: auto;
+  scrollbar-width: thin;
+}
+.project-file-btn {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 6px 8px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: #475771;
+  font-size: 11px;
+  text-align: left;
+}
+.project-file-btn:hover:not(:disabled) {
+  background: #ecf2fe;
+  color: #182238;
+}
+.project-file-btn.active {
+  border-color: #b8c9ff;
+  background: #ffffff;
+  color: #164be8;
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(22, 75, 232, 0.08);
+}
+.project-file-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.project-file-dirty {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #164be8;
+  flex-shrink: 0;
+}
+.present-file-badge {
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: rgba(59, 130, 246, 0.24);
+  border: 1px solid rgba(96, 165, 250, 0.35);
+  color: #dbeafe;
+  font-size: 11px;
+  font-weight: 500;
+}

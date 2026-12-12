@@ -110,6 +110,15 @@ export type LayoutGridInfo = {
   gutter: number;
 };
 
+export type ProjectBundle = {
+  name: string;
+  files: Record<string, Uint8Array>;
+  htmlPaths: string[];
+  activePath: string;
+  editedHtmls: Record<string, string>;
+  dirtyPaths: string[];
+};
+
 export type EditorState = {
   source: HandbookSource | null;
   pages: PageInfo[];

@@ -1,23 +1,37 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Icon from "./Icons";
 import { preparePresentationDocument } from "./document";
 import type { PageInfo } from "./types";
+
+export type PresentDoc = {
+  path: string;
+  title: string;
+  html: string;
+};
 
 export default function PresentModal({
   html,
   pages,
   initialPage,
+  projectDocs,
+  initialDocIndex = 0,
   onClose,
 }: {
   html: string;
   pages: PageInfo[];
   initialPage: number;
+  projectDocs?: PresentDoc[];
+  initialDocIndex?: number;
   onClose: () => void;
 }) {
+  const isMultiDoc = !!projectDocs && projectDocs.length > 1;
   const channel = useRef(crypto.randomUUID());
   const stageRef = useRef<HTMLDivElement>(null);
   const frameRef = useRef<HTMLIFrameElement>(null);
+
+  const [docIndex, setDocIndex] = useState(isMultiDoc ? initialDocIndex : 0);
   const [index, setIndex] = useState(initialPage);
+  const [docPageTotal, setDocPageTotal] = useState(pages.length || 1);
   const [pageSize, setPageSize] = useState(() => ({
     width: pages[initialPage]?.width || 1280,
     height: pages[initialPage]?.height || 720,
@@ -27,19 +41,67 @@ export default function PresentModal({
     height: window.innerHeight,
   }));
 
+  const activeDoc = isMultiDoc ? projectDocs[docIndex] : null;
+  const activeHtml = activeDoc ? activeDoc.html : html;
+  const frameInitialPage = isMultiDoc
+    ? docIndex === initialDocIndex
+      ? initialPage
+      : 0
+    : initialPage;
+
   const srcDoc = useMemo(
-    () => preparePresentationDocument(html, channel.current, initialPage),
-    [html, initialPage],
+    () =>
+      preparePresentationDocument(activeHtml, channel.current, frameInitialPage),
+    [activeHtml, frameInitialPage],
   );
 
-  const go = (next: number) => {
-    const clamped = Math.max(0, Math.min(pages.length - 1, next));
-    setIndex(clamped);
-    frameRef.current?.contentWindow?.postMessage(
-      { folioPresent: channel.current, action: "page", value: clamped },
-      "*",
-    );
-  };
+  const goPageInCurrentDoc = useCallback(
+    (next: number) => {
+      const total = isMultiDoc ? docPageTotal : pages.length;
+      const clamped = Math.max(0, Math.min(total - 1, next));
+      setIndex(clamped);
+      frameRef.current?.contentWindow?.postMessage(
+        { folioPresent: channel.current, action: "page", value: clamped },
+        "*",
+      );
+    },
+    [isMultiDoc, docPageTotal, pages.length],
+  );
+
+  const goDoc = useCallback(
+    (nextDoc: number) => {
+      if (!isMultiDoc || !projectDocs) return;
+      const clamped = Math.max(0, Math.min(projectDocs.length - 1, nextDoc));
+      setDocIndex(clamped);
+      setIndex(0);
+      setDocPageTotal(1);
+    },
+    [isMultiDoc, projectDocs],
+  );
+
+  const goNext = useCallback(() => {
+    if (isMultiDoc && projectDocs) {
+      if (index < docPageTotal - 1) {
+        goPageInCurrentDoc(index + 1);
+      } else if (docIndex < projectDocs.length - 1) {
+        goDoc(docIndex + 1);
+      }
+      return;
+    }
+    goPageInCurrentDoc(index + 1);
+  }, [isMultiDoc, projectDocs, index, docPageTotal, docIndex, goPageInCurrentDoc, goDoc]);
+
+  const goPrev = useCallback(() => {
+    if (isMultiDoc && projectDocs) {
+      if (index > 0) {
+        goPageInCurrentDoc(index - 1);
+      } else if (docIndex > 0) {
+        goDoc(docIndex - 1);
+      }
+      return;
+    }
+    goPageInCurrentDoc(index - 1);
+  }, [isMultiDoc, projectDocs, index, docIndex, goPageInCurrentDoc, goDoc]);
 
   useEffect(() => {
     const onResize = () =>
@@ -55,15 +117,15 @@ export default function PresentModal({
         onClose();
       } else if (["ArrowRight", "PageDown", " "].includes(e.key)) {
         e.preventDefault();
-        go(index + 1);
+        goNext();
       } else if (["ArrowLeft", "PageUp"].includes(e.key)) {
         e.preventDefault();
-        go(index - 1);
+        goPrev();
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [index, pages.length, onClose]);
+  }, [goNext, goPrev, onClose]);
 
   useEffect(() => {
     const onMessage = (event: MessageEvent) => {
@@ -74,18 +136,19 @@ export default function PresentModal({
         return;
       if (event.data.type === "page") {
         setIndex(event.data.index);
+        if (event.data.total) setDocPageTotal(event.data.total);
         if (event.data.width && event.data.height) {
           setPageSize({ width: event.data.width, height: event.data.height });
         }
       } else if (event.data.type === "key") {
-        if (event.data.key === "next") go(index + 1);
-        else if (event.data.key === "prev") go(index - 1);
+        if (event.data.key === "next") goNext();
+        else if (event.data.key === "prev") goPrev();
         else if (event.data.key === "exit") onClose();
       }
     };
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
-  }, [index, pages.length, onClose]);
+  }, [goNext, goPrev, onClose]);
 
   const padW = 48;
   const padH = 104;
@@ -102,6 +165,12 @@ export default function PresentModal({
       void document.exitFullscreen?.().catch(() => {});
     }
   };
+
+  const atStart = isMultiDoc ? docIndex <= 0 && index <= 0 : index <= 0;
+  const atEnd =
+    isMultiDoc && projectDocs
+      ? docIndex >= projectDocs.length - 1 && index >= docPageTotal - 1
+      : index >= pages.length - 1;
 
   return (
     <div
@@ -120,6 +189,7 @@ export default function PresentModal({
           }}
         >
           <iframe
+            key={isMultiDoc ? `doc-${docIndex}` : "single-doc"}
             ref={frameRef}
             title="全屏放映画布"
             className="present-frame"
@@ -136,10 +206,15 @@ export default function PresentModal({
       </div>
 
       <div className="present-controls">
+        {isMultiDoc && activeDoc && (
+          <span className="present-file-badge" title={activeDoc.path}>
+            {activeDoc.title}
+          </span>
+        )}
         <button
           className="present-btn"
-          disabled={index <= 0}
-          onClick={() => go(index - 1)}
+          disabled={atStart}
+          onClick={goPrev}
           aria-label="放映上一页"
         >
           <span className="previous">
@@ -148,24 +223,39 @@ export default function PresentModal({
           上一页
         </button>
         <div className="present-dots" role="tablist" aria-label="选择放映页码">
-          {pages.map((p, i) => (
-            <button
-              key={p.id}
-              type="button"
-              className={i === index ? "present-dot active" : "present-dot"}
-              aria-label={`跳到第 ${i + 1} 页`}
-              title={`第 ${i + 1} 页 · ${p.title}`}
-              onClick={() => go(i)}
-            />
-          ))}
+          {isMultiDoc && projectDocs
+            ? projectDocs.map((doc, i) => (
+                <button
+                  key={doc.path}
+                  type="button"
+                  className={i === docIndex ? "present-dot active" : "present-dot"}
+                  aria-label={`跳到文件 ${doc.title}`}
+                  title={doc.path}
+                  onClick={() => goDoc(i)}
+                />
+              ))
+            : pages.map((p, i) => (
+                <button
+                  key={p.id}
+                  type="button"
+                  className={i === index ? "present-dot active" : "present-dot"}
+                  aria-label={`跳到第 ${i + 1} 页`}
+                  title={`第 ${i + 1} 页 · ${p.title}`}
+                  onClick={() => goPageInCurrentDoc(i)}
+                />
+              ))}
         </div>
         <span className="present-counter">
-          {index + 1} / {pages.length}
+          {isMultiDoc && projectDocs
+            ? docPageTotal > 1
+              ? `${docIndex + 1} / ${projectDocs.length} · P${index + 1}/${docPageTotal}`
+              : `${docIndex + 1} / ${projectDocs.length}`
+            : `${index + 1} / ${pages.length}`}
         </span>
         <button
           className="present-btn"
-          disabled={index >= pages.length - 1}
-          onClick={() => go(index + 1)}
+          disabled={atEnd}
+          onClick={goNext}
           aria-label="放映下一页"
         >
           下一页

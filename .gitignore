@@ -7,3 +7,4 @@ dist/
 test-results/
 .qa/
 *.tsbuildinfo
+/tests
